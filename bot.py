@@ -1,8 +1,10 @@
+import asyncio
 import csv
 import json
 import os
 import re
-from datetime import datetime, timezone
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import discord
@@ -19,7 +21,10 @@ DEFAULT_HELPER_MESSAGE_TEXT = "🐦 Bird code detected"
 NFC_HELPER_MESSAGE_TEXT = "🌙 +🎙️ NFC code detected"
 
 NFC_REFERENCE_BASE_URL = "https://beki.jamessw.com/nfc"
-PRIOR_MESSAGE_LOOKBACK_LIMIT = 50
+PROMPT_MESSAGE_INTERVAL = 25
+PROMPT_TIME_INTERVAL = timedelta(hours=2)
+PRIOR_MESSAGE_LOOKBACK_LIMIT = 25
+CHANNEL_LOCKS = defaultdict(asyncio.Lock)
 
 NFC_CODES = {
     "CUPS",
@@ -68,110 +73,76 @@ else:
     ENABLED_CHANNEL_IDS = set()
 
 
-def today_key():
-    """Use UTC date for the once-per-day cooldown."""
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
-
-
 def load_state():
-    if not STATE_FILE.exists():
-        return {}
-
     try:
         with STATE_FILE.open("r", encoding="utf-8") as f:
-            return json.load(f)
-    except (json.JSONDecodeError, OSError):
-        return {}
+            state = json.load(f)
+        if isinstance(state, dict) and state.get("version") == 2:
+            return state
+    except (ValueError, OSError):
+        pass
+    # Daily cooldown records cannot be converted into reliable timestamps.
+    return {"version": 2, "channels": {}}
 
 
 def save_state(state):
+    temporary = STATE_FILE.with_suffix(".tmp")
     try:
-        with STATE_FILE.open("w", encoding="utf-8") as f:
+        with temporary.open("w", encoding="utf-8") as f:
             json.dump(state, f, indent=2, sort_keys=True)
-    except OSError:
-        # Do not crash the bot if state cannot be saved.
-        pass
+        temporary.replace(STATE_FILE)
+    except OSError as exc:
+        print(f"Could not persist prompt cooldowns: {exc}")
 
 
 def get_thread_or_channel_key(message):
-    """
-    Discord threads are channels.
-
-    For a thread/forum post, message.channel.id is the thread ID.
-    For a normal text channel, message.channel.id is the channel ID.
-    """
     guild_id = message.guild.id if message.guild else "dm"
-    channel_id = message.channel.id
-    return f"{guild_id}:{channel_id}"
+    return f"{guild_id}:{message.channel.id}"
 
 
-def get_codes_from_results(results):
-    """
-    Return unique codes from a decoded result list, preserving order.
-    """
-    codes = []
-    seen = set()
-
-    for code, _common_name in results:
-        if code not in seen:
-            codes.append(code)
-            seen.add(code)
-
-    return codes
-
-
-def get_new_codes_today(message, results):
-    """
-    Return codes in this message/title that have not yet triggered the helper
-    today in this thread/channel.
-    """
+def record_human_message(message, now):
     state = load_state()
-    key = get_thread_or_channel_key(message)
-    today = today_key()
-
-    all_codes_in_message = get_codes_from_results(results)
-
-    thread_state = state.get(key, {})
-
-    # Backward compatibility: older state used state[key] = "YYYY-MM-DD".
-    # If we see that old format, ignore it and start using per-code tracking.
-    if not isinstance(thread_state, dict):
-        thread_state = {}
-
-    seen_today = set(thread_state.get(today, []))
-
-    return [
-        code
-        for code in all_codes_in_message
-        if code not in seen_today
-    ]
-
-
-def mark_codes_seen_today(message, codes):
-    """
-    Mark specific codes as having triggered the helper today in this thread/channel.
-    """
-    if not codes:
+    if not state["channels"]:
         return
+    cutoff = (now - PROMPT_TIME_INTERVAL).timestamp()
+    # Expired records no longer affect eligibility, even after a restart.
+    for key, channel in list(state["channels"].items()):
+        channel["codes"] = {
+            code: record for code, record in channel["codes"].items()
+            if record["prompted_at"] > cutoff
+        }
+        if not channel["codes"]:
+            del state["channels"][key]
+    channel = state["channels"].get(get_thread_or_channel_key(message))
+    if channel:
+        channel["message_count"] += 1
+    save_state(state)
 
+
+def get_eligible_codes(message, results, now):
+    channel = load_state()["channels"].get(get_thread_or_channel_key(message), {})
+    records = channel.get("codes", {})
+    eligible = []
+    for code, _ in results:
+        record = records.get(code)
+        if (record is None
+                or now.timestamp() - record["prompted_at"] >= PROMPT_TIME_INTERVAL.total_seconds()
+                # The current triggering message is not an intervening message.
+                or channel["message_count"] - record["message_count"] > PROMPT_MESSAGE_INTERVAL):
+            eligible.append(code)
+    return eligible
+
+
+def mark_codes_prompted(message, codes, now):
     state = load_state()
-    key = get_thread_or_channel_key(message)
-    today = today_key()
-
-    thread_state = state.get(key, {})
-
-    # Backward compatibility with old state format.
-    if not isinstance(thread_state, dict):
-        thread_state = {}
-
-    seen_today = set(thread_state.get(today, []))
-    seen_today.update(codes)
-
-    # Keep only today's data for this thread/channel so the file does not grow forever.
-    state[key] = {
-        today: sorted(seen_today)
-    }
-
+    channel = state["channels"].setdefault(
+        get_thread_or_channel_key(message), {"message_count": 0, "codes": {}}
+    )
+    for code in codes:
+        channel["codes"][code] = {
+            "prompted_at": now.timestamp(),
+            "message_count": channel["message_count"],
+        }
     save_state(state)
 
 
@@ -260,32 +231,24 @@ def text_contains_common_name(text, common_name):
     return normalized_name in normalized_text
 
 
-async def common_name_appears_in_prior_messages(message, common_name):
-    """
-    Check whether the common name appeared in earlier messages in the same
-    channel/thread.
-
-    The limit is intentionally capped at PRIOR_MESSAGE_LOOKBACK_LIMIT so the bot
-    does not scan a very long channel or forum thread every time someone posts
-    a code.
-    """
+async def recent_human_messages(message):
+    """Read up to 25 human messages from the two hours before this message."""
+    texts = []
     try:
-        async for prior_message in message.channel.history(
-            limit=PRIOR_MESSAGE_LOOKBACK_LIMIT,
-            before=message,
+        async for prior in message.channel.history(
+            limit=None, before=message,
+            after=message.created_at - PROMPT_TIME_INTERVAL,
             oldest_first=False,
         ):
-            if prior_message.author.bot:
+            if prior.author.bot or getattr(prior, "webhook_id", None):
                 continue
-
-            if text_contains_common_name(prior_message.content or "", common_name):
-                return True
-
+            texts.append(prior.content or "")
+            if len(texts) >= PRIOR_MESSAGE_LOOKBACK_LIMIT:
+                break
     except (discord.Forbidden, discord.HTTPException):
-        # If history lookup fails, do not suppress the bot.
-        return False
-
-    return False
+        # Missing history must not prevent useful prompts.
+        pass
+    return texts
 
 
 def decode_single_raw_code(raw_code):
@@ -347,61 +310,31 @@ def get_thread_title_text_from_message(message):
     return ""
 
 
+def decode_message_codes(message):
+    """Explicit lookups bypass all automatic-prompt suppression rules."""
+    title = get_thread_title_text_from_message(message)
+    source = message.content or ""
+    if message.id == message.channel.id:
+        source = f"{title}\n{source}"
+    return unique_results(decode_codes_in_text(source))
+
+
 async def decode_codes_from_message_and_title(message):
-    """
-    Decode codes from the current message and thread/forum title.
-
-    Suppress a matched code if that code's common name already appears:
-    - in the thread/forum title
-    - earlier in the same message before the code
-    - in one of the previous PRIOR_MESSAGE_LOOKBACK_LIMIT messages in the same
-      channel/thread
-    """
-    results = []
-
     message_text = message.content or ""
     title_text = get_thread_title_text_from_message(message)
-
-    # Decode codes in the thread/forum title.
-    # If the title itself contains both the common name and the code, suppress.
-    # Only scan the title when processing the thread's original post.
-    for match in CODE_PATTERN.finditer(
-        title_text if message.id == message.channel.id else ""
-    ):
-        decoded = decode_single_raw_code(match.group(0))
-
-        if not decoded:
-            continue
-
-        code, common_name = decoded
-
-        if text_contains_common_name(title_text, common_name):
-            continue
-
-        results.append((code, common_name))
-
-    # Decode codes in the message, applying the common-name-before-code rule.
-    for match in CODE_PATTERN.finditer(message_text):
-        decoded = decode_single_raw_code(match.group(0))
-
-        if not decoded:
-            continue
-
-        code, common_name = decoded
-        text_before_code = message_text[:match.start()]
-
-        if text_contains_common_name(title_text, common_name):
-            continue
-
-        if text_contains_common_name(text_before_code, common_name):
-            continue
-
-        if await common_name_appears_in_prior_messages(message, common_name):
-            continue
-
-        results.append((code, common_name))
-
-    return unique_results(results)
+    candidates = [
+        (code, name) for code, name in decode_message_codes(message)
+        if not text_contains_common_name(message_text, name)
+        and not text_contains_common_name(title_text, name)
+    ]
+    if not candidates:
+        return []
+    # Fetch history once, regardless of how many codes appear in the message.
+    prior_texts = await recent_human_messages(message)
+    return [
+        (code, name) for code, name in candidates
+        if not any(text_contains_common_name(text, name) for text in prior_texts)
+    ]
 
 
 def get_helper_message_text(results):
@@ -526,7 +459,7 @@ class ShowBirdCodesView(discord.ui.View):
             )
             return
 
-        results = await decode_codes_from_message_and_title(source_message)
+        results = decode_message_codes(source_message)
         response = format_results(results)
 
         await interaction.response.send_message(
@@ -584,33 +517,29 @@ async def on_message(message):
     if not channel_is_enabled(message):
         return
 
-    results = await decode_codes_from_message_and_title(message)
-
-    if not results:
-        return
-
-    # Limit automatic helper reply to once per UTC day per code per thread/channel.
-    new_codes_today = get_new_codes_today(message, results)
-
-    if not new_codes_today:
-        return
-
-    helper_message_text = get_helper_message_text(results)
-
-    try:
-        await message.reply(
-            helper_message_text,
-            view=ShowBirdCodesView(),
-            mention_author=False,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-
-        mark_codes_seen_today(message, new_codes_today)
-
-    except discord.Forbidden as e:
-        print(f"reply failed: discord.Forbidden: {e}")
-    except discord.HTTPException as e:
-        print(f"reply failed: discord.HTTPException: {e}")
+    # Serialize this channel through send + state update to avoid duplicate prompts.
+    async with CHANNEL_LOCKS[get_thread_or_channel_key(message)]:
+        now = datetime.now(timezone.utc)
+        record_human_message(message, now)
+        raw_results = decode_message_codes(message)
+        eligible = set(get_eligible_codes(message, raw_results, now))
+        if not eligible:
+            return
+        results = await decode_codes_from_message_and_title(message)
+        results = [(code, name) for code, name in results if code in eligible]
+        if not results:
+            return
+        try:
+            await message.reply(
+                get_helper_message_text(results),
+                view=ShowBirdCodesView(),
+                mention_author=False,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            mark_codes_prompted(message, [code for code, _ in results],
+                                datetime.now(timezone.utc))
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            print(f"reply failed: {exc}")
 
 
 @bot.tree.command(name="birdcode", description="Look up a 4- or 5-letter bird/NFC code.")
@@ -631,7 +560,7 @@ async def birdcode(interaction: discord.Interaction, code: str):
         )
 
 
-if not DISCORD_TOKEN:
-    raise RuntimeError("Missing DISCORD_TOKEN environment variable.")
-
-bot.run(DISCORD_TOKEN)
+if __name__ == "__main__":
+    if not DISCORD_TOKEN:
+        raise RuntimeError("Missing DISCORD_TOKEN environment variable.")
+    bot.run(DISCORD_TOKEN)
